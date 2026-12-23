@@ -1,9 +1,12 @@
 import discord
+from discord import app_commands
 import json
 import ocr
 import os
 from groq import Groq
 import sheets
+import vod_review
+import yeardata
 from datetime import datetime, timedelta
 import pytz
 
@@ -20,8 +23,7 @@ KB_DISCORDS = {
     "soullessstart": {"name": "Soul", "role": "Support"},
     "holykitten": {"name": "Holy", "role": "Support"},
     "desertcold": {"name": "Desert", "role": "Support"},
-    "inssniper": {"name": "Insomnia", "role": "Coach"},
-    "imabsurd.": {"name": "Absurd", "role": "Coach"}
+    "notindom": {"name": "Indom", "role": "Manager"}
 }
 
 KAK_DISCORDS = {
@@ -42,7 +44,6 @@ EMOJI_DICT: dict[bool | str, str] = {
     "Damage": "⚔️",
     "Support": "🚑",
 }
-
 
 # Load codes_channels from config.json (or empty list if not exists)
 if os.path.exists('config.json'):
@@ -67,6 +68,8 @@ intents.message_content = True
 
 # Create a bot instance
 bot = discord.Client(intents=intents)
+tree = app_commands.CommandTree(bot)
+tree_synced = False
 
 def save_config():
     with open('config.json', 'w') as f:
@@ -74,7 +77,22 @@ def save_config():
 
 @bot.event
 async def on_ready():
+    global tree_synced
     print(f'Logged in as {bot.user}')
+    if not tree_synced:
+        # Guild-scoped commands update instantly, unlike global ones which can
+        # take up to an hour to propagate. Copy the commands into each guild,
+        # then push an empty global list to delete stale global registrations.
+        for guild in bot.guilds:
+            tree.copy_global_to(guild=guild)
+            await tree.sync(guild=guild)
+        tree.clear_commands(guild=None)
+        await tree.sync()
+        tree_synced = True
+        print(f'Slash commands synced to {len(bot.guilds)} guild(s)')
+
+vod_review.setup(tree)
+yeardata.setup(tree)
 
 @bot.event
 async def on_message(message):
@@ -82,67 +100,81 @@ async def on_message(message):
     if message.author == bot.user:
         return
 
+    # Validate new VOD review forum posts
+    if await vod_review.handle_forum_post(message):
+        return
+
     if message.content.startswith('!schedule'):
+        encoded_str = message.content[10:]
+        print(encoded_str)
+        
+
         est = pytz.timezone('America/New_York')
         now = datetime.now(est)
         days_until_monday = (7 - now.weekday()) % 7
-        if days_until_monday == 0:
-            days_until_monday = 7
+        # if days_until_monday == 0:
+        #     days_until_monday = 7
         
         next_monday =  now + timedelta(days=days_until_monday)
+        
+        # Send "Week of XXX" message first
+        week_start_date = next_monday.strftime('%b %-d')
+        week_end_date = (next_monday + timedelta(days=6)).strftime('%b %-d')
+        week_header = await message.channel.send(f"### Week of {week_start_date} - {week_end_date}")
+        
         for i in range(7):
+            
             current_day = next_monday + timedelta(days=i)
             day_name = current_day.strftime('%A')
             date_str = current_day.strftime('%b %-d')
-
-            # Create timestamps for 8pm and 10pm ET
+            
             time_8pm = current_day.replace(hour=20, minute=0, second=0, microsecond=0)
+            time_9pm = current_day.replace(hour=21, minute=0, second=0, microsecond=0)
             time_10pm = current_day.replace(hour=22, minute=0, second=0, microsecond=0)
             
-            # Convert to Unix timestamps
             timestamp_8pm = int(time_8pm.timestamp())
+            timestamp_9pm = int(time_9pm.timestamp())
             timestamp_10pm = int(time_10pm.timestamp())
-            
-            if day_name == 'Thursday':
+
+            block_char = encoded_str[i] if i < len(encoded_str) else "N/A"
+            msg_text = ""
+            if block_char == 'f':
+                msg_text = f"### {day_name} {date_str} – FACEIT Match Day\n<t:{timestamp_9pm}:t>"
+                schedule_msg = await message.channel.send(msg_text)
+                await schedule_msg.add_reaction('✅')
+            elif block_char == 's':
                 msg_text = f"### {day_name} {date_str} — SPCS Match Day\n<t:{timestamp_8pm}:t>\n<t:{timestamp_10pm}:t>"
+                schedule_msg = await message.channel.send(msg_text)
+                await schedule_msg.add_reaction('1️⃣')
+                await schedule_msg.add_reaction('2️⃣')
             else:
                 msg_text = f"{day_name} {date_str}\n<t:{timestamp_8pm}:t>\n<t:{timestamp_10pm}:t>"
-            schedule_msg = await message.channel.send(msg_text)
-            await schedule_msg.add_reaction('1️⃣')
-            await schedule_msg.add_reaction('2️⃣')
-
-    # if message.content.startswith('!buttonschedule'):
-    #     est = pytz.timezone('America/New_York')
-    #     now = datetime.now(est)
-    #     days_until_monday = (7 - now.weekday()) % 7
-    #     if days_until_monday == 0:
-    #         days_until_monday = 7
-        
-    #     next_monday =  now + timedelta(days=days_until_monday)
-    #     for i in range(7):
-    #         current_day = next_monday + timedelta(days=i)
-    #         day_name = current_day.strftime('%A')
-    #         date_str = current_day.strftime('%b %-d')
-
-    #         # Create timestamps for 8pm and 10pm ET
-    #         time_8pm = current_day.replace(hour=20, minute=0, second=0, microsecond=0)
-    #         time_10pm = current_day.replace(hour=22, minute=0, second=0, microsecond=0)
+                schedule_msg = await message.channel.send(msg_text)
+                await schedule_msg.add_reaction('1️⃣')
+                await schedule_msg.add_reaction('2️⃣')
             
-    #         # Convert to Unix timestamps
-    #         timestamp_8pm = int(time_8pm.timestamp())
-    #         timestamp_10pm = int(time_10pm.timestamp())
+            # if "faceit" in message.content.lower() and (day_name == "Friday"):
+            #     msg_text = f"### {day_name} {date_str} – FACEIT Match Day\n<t:{timestamp_9pm}:t>"
+            #     schedule_msg = await message.channel.send(msg_text)
+            #     await schedule_msg.add_reaction('✅')
+
+            # # Create timestamps for 8pm and 10pm ET
+            # else:
+            #     time_8pm = current_day.replace(hour=20, minute=0, second=0, microsecond=0)
+            #     time_10pm = current_day.replace(hour=22, minute=0, second=0, microsecond=0)
             
-    #         if day_name == 'Thursday':
-    #             msg_text = f"### {day_name} {date_str} — SPCS Match Day\n<t:{timestamp_8pm}:t>\n<t:{timestamp_10pm}:t>"
-    #         else:
-    #             msg_text = f"{day_name} {date_str}\n<t:{timestamp_8pm}:t>\n<t:{timestamp_10pm}:t>"
-    #         schedule_msg = await message.channel.send(msg_text)
-    #         await schedule_msg.add_reaction('1️⃣')
-    #         await schedule_msg.add_reaction('2️⃣')
+            #     # Convert to Unix timestamps
+            #     timestamp_8pm = int(time_8pm.timestamp())
+            #     timestamp_10pm = int(time_10pm.timestamp())
+            
+            #     if day_name == 'Thursday':
+            #         msg_text = f"### {day_name} {date_str} — SPCS Match Day\n<t:{timestamp_8pm}:t>\n<t:{timestamp_10pm}:t>"
+            #     else:
+            #         msg_text = f"{day_name} {date_str}\n<t:{timestamp_8pm}:t>\n<t:{timestamp_10pm}:t>"
+            #     schedule_msg = await message.channel.send(msg_text)
+                # await schedule_msg.add_reaction('1️⃣')
+                # await schedule_msg.add_reaction('2️⃣')
 
-
-        
-    #     # await message.channel.send("schedule")
     
     if message.content.startswith('!availability'):
         DISCORDS = KAK_DISCORDS if message.channel.name == "kak-schedule" else KB_DISCORDS
@@ -186,14 +218,13 @@ async def on_message(message):
                 support_bool = sum(1 for p in players if 'Support' in p) >= 2
                 composition_bool = tank_bool and damage_bool and support_bool
                 five_players_bool = len(players) >= 5
-                coach_bool = any('Coach' in p for p in players)
                 # print(block)
                 matrix_message += block + "\n"
                 # print(f"1-2-2: {EMOJI_DICT[composition_bool]}")
                 matrix_message += f"1-2-2: {EMOJI_DICT[composition_bool]}\n"
                 # print(f"5 players: {EMOJI_DICT[five_players_bool]}")
                 matrix_message += f"5 players: {EMOJI_DICT[five_players_bool]}\n"
-                matrix_embed.add_field(name=EMOJI_DICT[block], value=f"1-2-2: {EMOJI_DICT[composition_bool]}\n5 players: {EMOJI_DICT[five_players_bool]}\nCoach: {EMOJI_DICT[coach_bool]}", inline=True)
+                matrix_embed.add_field(name=EMOJI_DICT[block], value=f"1-2-2: {EMOJI_DICT[composition_bool]}\n5 players: {EMOJI_DICT[five_players_bool]}", inline=True)
 
         await message_to_reply_to.reply(embed=matrix_embed)
     
